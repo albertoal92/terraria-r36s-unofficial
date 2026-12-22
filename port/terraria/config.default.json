@@ -1,0 +1,22 @@
+{
+  "LastLaunchedVersion": 329,
+  "ResetDefaultUIScale": false,
+  "DisplayWidth": 640,
+  "DisplayHeight": 480,
+  "Fullscreen": true,
+  "WindowMaximized": false,
+  "WindowBorderless": true,
+  "GraphicsQuality": 3,
+  "LightingMode": 1,
+  "FrameSkipMode": 1,
+  "BackgroundEnabled": false,
+  "MapEnabled": false,
+  "Zoom": 1.0,
+  "UIScale": 0.8,
+  "QuickLaunch": true,
+  "ForegroundSunlightEffects": false,
+  "UseHeatDistortion": false,
+  "UseStormEffect": false,
+  "BackgroundParallax": 0,
+  "WaveQuality": 0
+}

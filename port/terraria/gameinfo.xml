@@ -1,0 +1,11 @@
+<?xml version="1.0"?>
+<gameList>
+  <game>
+    <path>./Terraria.sh</path>
+    <name>Terraria</name>
+    <desc>Unofficial R36S build of Terraria 1.4.6.2 (bundled .NET 8, ASTC texture cache). Requires your own GOG copy.</desc>
+    <developer>Re-Logic</developer>
+    <publisher>Re-Logic</publisher>
+    <genre>Adventure, Sandbox</genre>
+  </game>
+</gameList>

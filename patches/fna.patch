@@ -1,0 +1,824 @@
+diff --git a/Makefile b/Makefile
+index defdcc0..0c022e2 100644
+--- a/Makefile
++++ b/Makefile
+@@ -31,6 +31,8 @@ SRC = \
+ 	src/Content/ContentLoadException.cs \
+ 	src/Content/ContentManager.cs \
+ 	src/Content/ContentReader.cs \
++	src/R36SCache.cs \
++	src/R36SProf.cs \
+ 	src/Content/ContentReaders/AlphaTestEffectReader.cs \
+ 	src/Content/ContentReaders/ArrayReader.cs \
+ 	src/Content/ContentReaders/BasicEffectReader.cs \
+diff --git a/src/Content/ContentManager.cs b/src/Content/ContentManager.cs
+index da3490e..68afb3e 100644
+--- a/src/Content/ContentManager.cs
++++ b/src/Content/ContentManager.cs
+@@ -296,6 +296,33 @@ namespace Microsoft.Xna.Framework.Content
+ 				}
+ 			}
+ 
++			// R36S: textura din cache ASTC (consola) / cheie pentru harta (PC)
++			R36SCache.CurrentKey = null;
++			if (typeof(T) == typeof(Texture2D) && R36SCache.Active)
++			{
++				MemoryStream r36sMs = R36SCache.Slurp(stream);
++				stream.Close();
++				stream = r36sMs;
++				string r36sKey = R36SCache.ContentKey(r36sMs);
++				R36SCache.CurrentKey = r36sKey;
++				Texture2D r36sTex = R36SCache.TryLoad(GetGraphicsDevice(), r36sKey);
++				if (r36sTex != null)
++				{
++					stream.Close();
++					r36sTex.Name = assetName;
++					if (recordDisposableObject != null)
++					{
++						recordDisposableObject(r36sTex);
++					}
++					else
++					{
++						disposableAssets.Add(r36sTex);
++					}
++					return (T) (object) r36sTex;
++				}
++			}
++
++			if (R36SCache.Tracing) R36SCache.Trace("ASSET " + typeof(T).Name + " " + (R36SCache.CurrentKey ?? "-") + " " + assetName);
+ 			// Check for XNB header
+ 			stream.Read(xnbHeader, 0, xnbHeader.Length);
+ 			if (	xnbHeader[0] == 'X' &&
+@@ -471,6 +498,38 @@ namespace Microsoft.Xna.Framework.Content
+ 			// The next int32 is the length of the XNB file
+ 			int xnbLength = xnbReader.ReadInt32();
+ 			ContentReader reader;
++			// R36S: xnb recomprimat cu Deflate (flag 0x20), decomprimat nativ prin zlib
++			if ((flags & 0x20) != 0)
++			{
++				int r36sSize = xnbReader.ReadInt32();
++				MemoryStream r36sOut = new MemoryStream(
++					new byte[r36sSize], 0, r36sSize, true, true
++				);
++				byte[] r36sBuf = r36sOut.GetBuffer();
++				int r36sGot = 0;
++				using (System.IO.Compression.DeflateStream r36sZ = new System.IO.Compression.DeflateStream(
++					stream, System.IO.Compression.CompressionMode.Decompress, true))
++				{
++					int r36sN;
++					while (	r36sGot < r36sSize &&
++						(r36sN = r36sZ.Read(r36sBuf, r36sGot, r36sSize - r36sGot)) > 0	)
++					{
++						r36sGot += r36sN;
++					}
++				}
++				if (r36sGot != r36sSize)
++				{
++					throw new ContentLoadException("R36S: deflate esuat pentru " + originalAssetName);
++				}
++				return new ContentReader(
++					this,
++					r36sOut,
++					originalAssetName,
++					version,
++					platform,
++					recordDisposableObject
++				);
++			}
+ 			if (compressed)
+ 			{
+ 				/* Decompress the XNB
+diff --git a/src/Content/ContentReaders/Texture2DReader.cs b/src/Content/ContentReaders/Texture2DReader.cs
+index e54d68e..73ee596 100644
+--- a/src/Content/ContentReaders/Texture2DReader.cs
++++ b/src/Content/ContentReaders/Texture2DReader.cs
+@@ -94,6 +94,7 @@ namespace Microsoft.Xna.Framework.Content
+ 				convertedFormat = SurfaceFormat.Color;
+ 			}
+ 
++			if (R36SCache.Tracing) R36SCache.Trace("T2D " + (R36SCache.CurrentKey ?? "-") + " " + surfaceFormat.ToString() + " " + width.ToString() + "x" + height.ToString() + " lv" + levelCount.ToString() + " " + reader.AssetName);
+ 			// Check for duplicate instances
+ 			if (existingInstance == null)
+ 			{
+@@ -169,6 +170,7 @@ namespace Microsoft.Xna.Framework.Content
+ 					{
+ 						levelData = reader.ReadBytes(levelDataSizeInBytes);
+ 					}
++					ulong r36sRaw = R36SCache.Mapping ? R36SCache.Hash(levelData, 0, levelDataSizeInBytes) : 0;
+ 					if (surfaceFormat == SurfaceFormat.Dxt1)
+ 					{
+ 						levelData = DxtUtil.DecompressDxt1(
+@@ -194,6 +196,7 @@ namespace Microsoft.Xna.Framework.Content
+ 						);
+ 					}
+ 					levelDataSizeInBytes = levelData.Length;
++					if (R36SCache.Mapping && level == 0) R36SCache.RecordDxt(r36sRaw, levelData, levelWidth, levelHeight);
+ 				}
+ 
+ 				int levelDataByteOffset = 0;
+@@ -221,6 +224,14 @@ namespace Microsoft.Xna.Framework.Content
+ 						levelData = reader.ReadBytes(levelDataSizeInBytes);
+ 					}
+ 				}
++				// R36S: pe PC noteaza cheie -> hash pentru harta ASTC
++				if (	level == 0 && levelCountOutput == 1 &&
++					convertedFormat == SurfaceFormat.Color &&
++					R36SCache.Mapping	)
++				{
++					R36SCache.Record(width, height, levelData, levelDataByteOffset, levelDataSizeInBytes);
++				}
++				R36SCache.InReader = true;
+ 				texture.SetData(
+ 					level,
+ 					null,
+@@ -228,6 +239,7 @@ namespace Microsoft.Xna.Framework.Content
+ 					levelDataByteOffset,
+ 					levelDataSizeInBytes
+ 				);
++				R36SCache.InReader = false;
+ 
+ 			}
+ 
+diff --git a/src/Game.cs b/src/Game.cs
+index 14021ec..2acbe87 100644
+--- a/src/Game.cs
++++ b/src/Game.cs
+@@ -222,6 +222,14 @@ namespace Microsoft.Xna.Framework
+ 
+ 		private static readonly TimeSpan MaxElapsedTime = TimeSpan.FromMilliseconds(500);
+ 
++		// R36S: cate update-uri de recuperat cel mult pe cadru (0 = nelimitat, ca in FNA)
++		private static readonly int r36sMaxSteps = R36SReadSteps();
++		private static int R36SReadSteps()
++		{
++			int n;
++			return int.TryParse(Environment.GetEnvironmentVariable("R36S_MAXSTEPS"), out n) && n > 0 ? n : 0;
++		}
++
+ 		private bool[] textInputControlDown;
+ 		private bool textInputSuppress;
+ 
+@@ -469,6 +477,11 @@ namespace Microsoft.Xna.Framework
+ 			{
+ 				accumulatedElapsedTime = MaxElapsedTime;
+ 			}
++			if (	r36sMaxSteps > 0 && IsFixedTimeStep &&
++				accumulatedElapsedTime.Ticks > TargetElapsedTime.Ticks * r36sMaxSteps	)
++			{
++				accumulatedElapsedTime = TimeSpan.FromTicks(TargetElapsedTime.Ticks * r36sMaxSteps);
++			}
+ 
+ 			if (IsFixedTimeStep)
+ 			{
+diff --git a/src/Graphics/SpriteBatch.cs b/src/Graphics/SpriteBatch.cs
+index 0a0dffb..ce94df6 100644
+--- a/src/Graphics/SpriteBatch.cs
++++ b/src/Graphics/SpriteBatch.cs
+@@ -1201,6 +1201,163 @@ namespace Microsoft.Xna.Framework.Graphics
+ 			}
+ 		}
+ 
++		/* R36S: regrupare pe textura in modul Deferred (patcher/r36s_grupare.py).
++		 * Fiecare sprite intra in cel mai recent lot cu aceeasi textura, daca acel lot nu e inaintea
++		 * vreunui sprite anterior care il intersecteaza; altfel deschide un lot nou. Intersectia: dreptunghiuri
++		 * (din varfuri, inainte de matrice) cautate printr-o grila de celule de 32 px; celulele foarte pline
++		 * folosesc maximul celulei (conservator). Rezultat: aceeasi imagine, mai putine schimbari de textura.
++		 */
++		private static readonly bool r36sGroup = Environment.GetEnvironmentVariable("R36S_GRUPARE") != "0";
++		// R36S_GRUPARE=2: verificare completa (O(n^2), doar pe PC): perechi care se intersecteaza si si-au inversat ordinea
++		private static readonly bool r36sVerify = Environment.GetEnvironmentVariable("R36S_GRUPARE") == "2";
++		public static long R36SDraws, R36SSprites, R36SSaved, R36SBad, R36SChecked;
++		private static int r36sFlush;
++		private const int R36S_G = 64, R36S_CELL = 32, R36S_CAP = 48;
++		private static readonly int[] r36sHead = new int[R36S_G * R36S_G];
++		private static readonly int[] r36sCellMax = new int[R36S_G * R36S_G];
++		private static readonly int[] r36sCellN = new int[R36S_G * R36S_G];
++		private static int[] r36sEntSprite = new int[8192], r36sEntNext = new int[8192];
++		private static readonly int[] r36sBatchOf = new int[MAX_SPRITES];
++		private static readonly int[] r36sCount = new int[MAX_SPRITES + 1];
++		private static readonly float[] r36sBox = new float[MAX_SPRITES * 4];
++		private static readonly VertexPositionColorTexture4[] r36sTmpV = new VertexPositionColorTexture4[MAX_SPRITES];
++		private static readonly Texture2D[] r36sTmpT = new Texture2D[MAX_SPRITES];
++
++		private unsafe void R36SRegroup()
++		{
++			int n = numSprites;
++			int runs = 1;
++			for (int i = 1; i < n; i += 1)
++			{
++				if (textureInfo[i] != textureInfo[i - 1]) runs += 1;
++			}
++			if (runs < 4) return;
++			int flush = ++r36sFlush;
++			Array.Clear(r36sCellN, 0, r36sCellN.Length);
++			Array.Clear(r36sCellMax, 0, r36sCellMax.Length);
++			int nEnt = 0, nb = 0, floor = 0;
++			fixed (VertexPositionColorTexture4* v = &vertexInfo[0])
++			{
++				for (int i = 0; i < n; i += 1)
++				{
++					VertexPositionColorTexture4* s = &v[i];
++					float x0 = Math.Min(Math.Min(s->Position0.X, s->Position1.X), Math.Min(s->Position2.X, s->Position3.X));
++					float x1 = Math.Max(Math.Max(s->Position0.X, s->Position1.X), Math.Max(s->Position2.X, s->Position3.X));
++					float y0 = Math.Min(Math.Min(s->Position0.Y, s->Position1.Y), Math.Min(s->Position2.Y, s->Position3.Y));
++					float y1 = Math.Max(Math.Max(s->Position0.Y, s->Position1.Y), Math.Max(s->Position2.Y, s->Position3.Y));
++					// NaN sau coordonate uriase: bariera (dupa tot ce a fost, inaintea a tot ce urmeaza)
++					bool ok = x0 > -1e6f && x1 < 1e6f && y0 > -1e6f && y1 < 1e6f;
++					int k = floor - 1;
++					int cx0 = 0, cx1 = -1, cy0 = 0, cy1 = -1;
++					if (!ok)
++					{
++						k = nb - 1;
++					}
++					else
++					{
++						cx0 = (int) Math.Floor(x0 / R36S_CELL); cx1 = (int) Math.Floor(x1 / R36S_CELL);
++						cy0 = (int) Math.Floor(y0 / R36S_CELL); cy1 = (int) Math.Floor(y1 / R36S_CELL);
++						if (cx1 - cx0 >= R36S_G) { cx0 = 0; cx1 = R36S_G - 1; }
++						if (cy1 - cy0 >= R36S_G) { cy0 = 0; cy1 = R36S_G - 1; }
++						for (int cy = cy0; cy <= cy1; cy += 1)
++						{
++							for (int cx = cx0; cx <= cx1; cx += 1)
++							{
++								int c = (cx & (R36S_G - 1)) | ((cy & (R36S_G - 1)) << 6);
++								int cn = r36sCellN[c];
++								if (cn == 0 || r36sCellMax[c] - 1 <= k) continue;
++								if (cn > R36S_CAP) { k = r36sCellMax[c] - 1; continue; }
++								for (int e = r36sHead[c]; e >= 0; e = r36sEntNext[e])
++								{
++									int o = r36sEntSprite[e];
++									int bo = r36sBatchOf[o];
++									if (bo <= k) continue;
++									int ob = o * 4;
++									if (x0 < r36sBox[ob + 2] && r36sBox[ob] < x1 && y0 < r36sBox[ob + 3] && r36sBox[ob + 1] < y1)
++									{
++										k = bo;
++									}
++								}
++							}
++						}
++					}
++					Texture2D t = textureInfo[i];
++					int b;
++					if (t.r36sGrpFlush == flush && t.r36sGrpBatch >= k)
++					{
++						b = t.r36sGrpBatch;
++					}
++					else
++					{
++						b = nb; nb += 1;
++						t.r36sGrpFlush = flush; t.r36sGrpBatch = b;
++					}
++					r36sBatchOf[i] = b;
++					if (!ok)
++					{
++						floor = b + 1;
++						r36sBox[i * 4] = r36sBox[i * 4 + 1] = r36sBox[i * 4 + 2] = r36sBox[i * 4 + 3] = 0f;
++						continue;
++					}
++					int bb = i * 4;
++					r36sBox[bb] = x0; r36sBox[bb + 1] = y0; r36sBox[bb + 2] = x1; r36sBox[bb + 3] = y1;
++					for (int cy = cy0; cy <= cy1; cy += 1)
++					{
++						for (int cx = cx0; cx <= cx1; cx += 1)
++						{
++							int c = (cx & (R36S_G - 1)) | ((cy & (R36S_G - 1)) << 6);
++							if (r36sCellMax[c] < b + 1) r36sCellMax[c] = b + 1;
++							int cn = r36sCellN[c];
++							if (cn <= R36S_CAP)
++							{
++								if (nEnt == r36sEntSprite.Length)
++								{
++									Array.Resize(ref r36sEntSprite, nEnt * 2);
++									Array.Resize(ref r36sEntNext, nEnt * 2);
++								}
++								r36sEntSprite[nEnt] = i;
++								r36sEntNext[nEnt] = (cn == 0) ? -1 : r36sHead[c];
++								r36sHead[c] = nEnt;
++								nEnt += 1;
++							}
++							r36sCellN[c] = cn + 1;
++						}
++					}
++				}
++			}
++			if (nb >= runs) return;
++			if (r36sVerify)
++			{
++				for (int i = 0; i < n; i += 1)
++				{
++					int bi = i * 4;
++					for (int j = i + 1; j < n; j += 1)
++					{
++						if (r36sBatchOf[i] <= r36sBatchOf[j]) continue;
++						int bj = j * 4;
++						R36SChecked += 1;
++						if (r36sBox[bi] < r36sBox[bj + 2] && r36sBox[bj] < r36sBox[bi + 2] && r36sBox[bi + 1] < r36sBox[bj + 3] && r36sBox[bj + 1] < r36sBox[bi + 3])
++						{
++							R36SBad += 1;
++						}
++					}
++				}
++			}
++			R36SSaved += runs - nb;
++			Array.Clear(r36sCount, 0, nb + 1);
++			for (int i = 0; i < n; i += 1) r36sCount[r36sBatchOf[i] + 1] += 1;
++			for (int b = 1; b <= nb; b += 1) r36sCount[b] += r36sCount[b - 1];
++			for (int i = 0; i < n; i += 1)
++			{
++				int p = r36sCount[r36sBatchOf[i]]++;
++				r36sTmpV[p] = vertexInfo[i];
++				r36sTmpT[p] = textureInfo[i];
++			}
++			Array.Copy(r36sTmpV, vertexInfo, n);
++			Array.Copy(r36sTmpT, textureInfo, n);
++			Array.Clear(r36sTmpT, 0, n);
++		}
++
+ 		private unsafe void FlushBatch()
+ 		{
+ 			PrepRenderState();
+@@ -1210,6 +1367,11 @@ namespace Microsoft.Xna.Framework.Graphics
+ 				// Nothing to do.
+ 				return;
+ 			}
++			R36SSprites += numSprites;
++			if (sortMode == SpriteSortMode.Deferred && r36sGroup && numSprites > 3 && numSprites <= MAX_SPRITES)
++			{
++				R36SRegroup();
++			}
+ 
+ 			if (sortMode != SpriteSortMode.Deferred)
+ 			{
+@@ -1462,6 +1624,7 @@ namespace Microsoft.Xna.Framework.Graphics
+ 
+ 		private void DrawPrimitives(Texture texture, int baseSprite, int batchSize)
+ 		{
++			R36SDraws += 1;
+ 			if (customEffect != null)
+ 			{
+ 				foreach (EffectPass pass in customEffect.CurrentTechnique.Passes)
+diff --git a/src/Graphics/Texture2D.cs b/src/Graphics/Texture2D.cs
+index fd9b7a7..96b6622 100644
+--- a/src/Graphics/Texture2D.cs
++++ b/src/Graphics/Texture2D.cs
+@@ -17,6 +17,9 @@ namespace Microsoft.Xna.Framework.Graphics
+ {
+ 	public class Texture2D : Texture
+ 	{
++		// R36S: folosite de SpriteBatch.R36SRegroup (ultimul lot cu textura asta, in golirea curenta)
++		internal int r36sGrpFlush, r36sGrpBatch;
++
+ 		#region Public Properties
+ 
+ 		public int Width
+@@ -115,6 +118,8 @@ namespace Microsoft.Xna.Framework.Graphics
+ 				Format = format;
+ 			}
+ 
++			R36SProf.NewTextures += 1;
++			R36SProf.NewTexPix += (long) width * height;
+ 			texture = FNA3D.FNA3D_CreateTexture2D(
+ 				GraphicsDevice.GLDevice,
+ 				Format,
+@@ -191,6 +196,7 @@ namespace Microsoft.Xna.Framework.Graphics
+ 			}
+ 			int elementSize = MarshalHelper.SizeOf<T>();
+ 			int requiredBytes = (w * h * GetFormatSizeEXT(Format)) / GetBlockSizeSquaredEXT(Format);
++			if (Microsoft.Xna.Framework.Content.R36SCache.Tracing && !Microsoft.Xna.Framework.Content.R36SCache.InReader && w * h >= 4096) Microsoft.Xna.Framework.Content.R36SCache.Trace("SETDATA " + w.ToString() + "x" + h.ToString() + " " + new System.Diagnostics.StackTrace(1, false).GetFrame(0).GetMethod().DeclaringType.FullName + "." + new System.Diagnostics.StackTrace(1, false).GetFrame(0).GetMethod().Name);
+ 			int availableBytes = elementCount * elementSize;
+ 			if (requiredBytes > availableBytes)
+ 			{
+@@ -422,6 +428,7 @@ namespace Microsoft.Xna.Framework.Graphics
+ 
+ 		public static Texture2D FromStream(GraphicsDevice graphicsDevice, Stream stream)
+ 		{
++			if (Microsoft.Xna.Framework.Content.R36SCache.Tracing) Microsoft.Xna.Framework.Content.R36SCache.Trace("FROMSTREAM " + new System.Diagnostics.StackTrace(1, false).GetFrame(0).GetMethod().DeclaringType.FullName);
+ 			if (stream.CanSeek && stream.Position == stream.Length)
+ 			{
+ 				stream.Seek(0, SeekOrigin.Begin);
+diff --git a/src/TitleContainer.cs b/src/TitleContainer.cs
+index e0dd2d2..b06e6cc 100644
+--- a/src/TitleContainer.cs
++++ b/src/TitleContainer.cs
+@@ -45,9 +45,42 @@ namespace Microsoft.Xna.Framework
+ #endif
+ 			if (Path.IsPathRooted(safeName))
+ 			{
+-				return File.OpenRead(safeName);
++				return File.OpenRead(R36SImg(safeName));
+ 			}
+-			return File.OpenRead(Path.Combine(TitleLocation.Path, safeName));
++			return File.OpenRead(R36SImg(Path.Combine(TitleLocation.Path, safeName)));
++		}
++
++		private static bool r36sImgInit;
++		private static string r36sImgDir, r36sImgSrc;
++		internal static string R36SImg(string full)
++		{
++			if (!r36sImgInit)
++			{
++				r36sImgInit = true;
++				try
++				{
++					string d = Path.Combine(TitleLocation.Path, "R36SImages");
++					if (Environment.GetEnvironmentVariable("R36S_IMAGINI") != "0" && Directory.Exists(d))
++					{
++						r36sImgDir = d;
++						r36sImgSrc = Path.GetFullPath(Path.Combine(Path.Combine(TitleLocation.Path, "Content"), "Images"));
++					}
++					Console.WriteLine("R36S IMAGINI: " + (r36sImgDir != null ? "grupate in " + d : "director plat"));
++				}
++				catch (Exception) { r36sImgDir = null; }
++			}
++			if (r36sImgDir == null) return full;
++			try
++			{
++				string f = Path.GetFullPath(full);
++				if (!string.Equals(Path.GetDirectoryName(f), r36sImgSrc, StringComparison.OrdinalIgnoreCase)) return full;
++				string n = Path.GetFileName(f);
++				uint h = 2166136261;
++				foreach (char c in n.ToLowerInvariant()) { h = (h ^ c) * 16777619; }
++				string alt = Path.Combine(Path.Combine(r36sImgDir, (h & 127).ToString("x2")), n);
++				return File.Exists(alt) ? alt : full;
++			}
++			catch (Exception) { return full; }
+ 		}
+ 
+ 		#endregion
+diff --git a/src/R36SCache.cs b/src/R36SCache.cs
+new file mode 100644
+index 0000000..accd32d
+--- /dev/null
++++ b/src/R36SCache.cs
+@@ -0,0 +1,189 @@
++/* R36S: cache de texturi ASTC pentru portul Terraria pe R36S */
++using System;
++using System.Collections.Generic;
++using System.IO;
++using System.Runtime.InteropServices;
++using System.Text;
++using Microsoft.Xna.Framework.Graphics;
++
++namespace Microsoft.Xna.Framework.Content
++{
++	internal static class R36SCache
++	{
++		[ThreadStatic]
++		internal static string CurrentKey;
++
++		private static readonly string mapFile = Environment.GetEnvironmentVariable("R36S_MAPFILE");
++		private static readonly string astcDir = Environment.GetEnvironmentVariable("R36S_ASTC_DIR");
++		private static readonly object sync = new object();
++		private static Dictionary<string, string[]> map;
++
++		internal static bool Mapping
++		{
++			get { return mapFile != null; }
++		}
++
++		internal static string MakeKey(string assetName, Stream stream)
++		{
++			string n = null;
++			FileStream fs = stream as FileStream;
++			if (fs != null)
++			{
++				n = fs.Name;
++			}
++			if (n == null)
++			{
++				n = assetName;
++			}
++			n = n.Replace('\\', '/');
++			int i = n.LastIndexOf("/Content/", StringComparison.OrdinalIgnoreCase);
++			if (i >= 0)
++			{
++				n = n.Substring(i + 9);
++			}
++			return n.ToLowerInvariant();
++		}
++
++		[ThreadStatic]
++		internal static bool InReader;
++
++		private static readonly string traceFile = Environment.GetEnvironmentVariable("R36S_TRACE");
++
++		internal static bool Tracing
++		{
++			get { return traceFile != null; }
++		}
++
++		internal static void Trace(string line)
++		{
++			if (traceFile == null)
++			{
++				return;
++			}
++			lock (sync)
++			{
++				File.AppendAllText(traceFile, line + "\n");
++			}
++		}
++
++		internal static bool Active
++		{
++			get { return mapFile != null || astcDir != null; }
++		}
++
++		internal static MemoryStream Slurp(Stream src)
++		{
++			MemoryStream ms = new MemoryStream();
++			src.CopyTo(ms);
++			ms.Position = 0;
++			return ms;
++		}
++
++		internal static string ContentKey(MemoryStream ms)
++		{
++			byte[] b = ms.GetBuffer();
++			int n = (int) ms.Length;
++			return "x" + Hash(b, 0, n).ToString("x16") + "_" + n.ToString();
++		}
++
++		internal static ulong Hash(byte[] p, int off, int n)
++		{
++			ulong h = 1469598103934665603UL ^ (ulong) n;
++			int i = 0;
++			for (; i + 8 <= n; i += 8)
++			{
++				h ^= BitConverter.ToUInt64(p, off + i);
++				h *= 1099511628211UL;
++				h ^= h >> 32;
++			}
++			for (; i < n; i += 1)
++			{
++				h ^= p[off + i];
++				h *= 1099511628211UL;
++			}
++			return h;
++		}
++
++		internal static void Record(int w, int h, byte[] data, int off, int len)
++		{
++			if (mapFile == null || CurrentKey == null || data == null || len < w * h * 4)
++			{
++				return;
++			}
++			ulong hs = Hash(data, off, w * h * 4);
++			string line = CurrentKey + "\t" + hs.ToString("x16") + "\t" + w.ToString() + "\t" + h.ToString() + "\n";
++			lock (sync)
++			{
++				File.AppendAllText(mapFile, line);
++			}
++		}
++
++		internal static void RecordDxt(ulong raw, byte[] rgba, int w, int h)
++		{
++			if (mapFile == null || rgba == null || rgba.Length < w * h * 4)
++			{
++				return;
++			}
++			string line = "dxt\t" + raw.ToString("x16") + "\t" + Hash(rgba, 0, w * h * 4).ToString("x16") + "\t" + w.ToString() + "\t" + h.ToString() + "\n";
++			lock (sync)
++			{
++				File.AppendAllText(mapFile, line);
++			}
++		}
++
++		internal static Texture2D TryLoad(GraphicsDevice device, string key)
++		{
++			if (astcDir == null || key == null)
++			{
++				return null;
++			}
++			lock (sync)
++			{
++				if (map == null)
++				{
++					Dictionary<string, string[]> m = new Dictionary<string, string[]>();
++					string f = Path.Combine(astcDir, "astcmap.txt");
++					if (File.Exists(f))
++					{
++						foreach (string line in File.ReadAllLines(f))
++						{
++							string[] p = line.Split('\t');
++							if (p.Length == 4)
++							{
++								m[p[0]] = p;
++							}
++						}
++					}
++					Console.WriteLine("R36S: harta ASTC: " + m.Count.ToString() + " intrari");
++					map = m;
++				}
++			}
++			string[] e;
++			if (!map.TryGetValue(key, out e))
++			{
++				return null;
++			}
++			int w = int.Parse(e[2]);
++			int h = int.Parse(e[3]);
++			ulong hs = Convert.ToUInt64(e[1], 16);
++			Texture2D tex = new Texture2D(device, w, h, false, SurfaceFormat.Color);
++			byte[] marker = new byte[16];
++			Encoding.ASCII.GetBytes("R36SASTC").CopyTo(marker, 0);
++			BitConverter.GetBytes(hs).CopyTo(marker, 8);
++			GCHandle gh = GCHandle.Alloc(marker, GCHandleType.Pinned);
++			try
++			{
++				FNA3D.FNA3D_SetTextureData2D(
++					device.GLDevice, tex.texture,
++					0, 0, w, h, 0,
++					gh.AddrOfPinnedObject(), 16
++				);
++			}
++			finally
++			{
++				gh.Free();
++			}
++			return tex;
++		}
++	}
++}
+diff --git a/src/R36SProf.cs b/src/R36SProf.cs
+new file mode 100644
+index 0000000..d85195b
+--- /dev/null
++++ b/src/R36SProf.cs
+@@ -0,0 +1,175 @@
++/* R36S: profiler simplu pentru portul Terraria */
++using System;
++using System.Diagnostics;
++
++namespace Microsoft.Xna.Framework
++{
++	public static class R36SProf
++	{
++		private static readonly Stopwatch clock = Stopwatch.StartNew();
++		private static readonly string[] names = { "update", "draw", "p2", "p3" };
++		private static long[] start = new long[4];
++		private static long[] total = new long[4];
++		private static long[] worst = new long[4];
++		private static int[] calls = new int[4];
++		private static long lastReport = 0;
++		private static int g0, g1, g2;
++
++		public static void Begin(int id)
++		{
++			start[id] = clock.ElapsedTicks;
++		}
++
++		public static void End(int id)
++		{
++			long d = clock.ElapsedTicks - start[id];
++			total[id] += d;
++			calls[id] += 1;
++			if (d > worst[id]) worst[id] = d;
++			if (id == 0) { fUpd += d; fUpdN += 1; }
++			if (id == 1) { Slow(d); Report(); }
++		}
++
++		/* R36S: cadre lente (patcher/r36s_lent.py) */
++		public static int NewTextures;
++		public static long NewTexPix;
++		private static string mark, pending;
++		public static void Mark(string m) { mark = (mark == null) ? m : mark + "," + m; }
++		private static readonly long slowTicks = SlowTicks();
++		private static long SlowTicks()
++		{
++			string s = Environment.GetEnvironmentVariable("R36S_LENT");
++			int ms;
++			if (s == null || !int.TryParse(s, out ms)) ms = 120;
++			return ms <= 0 ? long.MaxValue : ms * Stopwatch.Frequency / 1000;
++		}
++		private static long fEnd, fUpd, sJitT;
++		private static int fUpdN, sg0, sg1, sg2, sJit, sTex, slowN;
++		private static long sPix;
++		private static Func<bool, long> jitCount;
++		private static Func<bool, TimeSpan> jitTime;
++		private static bool jitInit;
++		/* R36S: timpul total in care GC a oprit jocul (.NET 7+, prin reflectie; Mono nu il are) */
++		private static Func<TimeSpan> gcPause;
++		private static long sPause, rPause;
++		private static long Pause() { return gcPause != null ? gcPause().Ticks : 0; }
++		/* R36S: detalii despre ultima colectare completa (GC.GetGCMemoryInfo, .NET 5+) */
++		private static int gc2Log;
++		private static void Gc2Info()
++		{
++			if (gc2Log >= 60) return;
++			gc2Log += 1;
++			try
++			{
++				Type k = typeof(object).Assembly.GetType("System.GCKind");
++				System.Reflection.MethodInfo m = k == null ? null : typeof(GC).GetMethod("GetGCMemoryInfo", new Type[] { k });
++				if (m == null) return;
++				// ultima completa: blocanta (2) sau in fundal (3), care are indexul mai mare
++				object i = m.Invoke(null, new object[] { Enum.ToObject(k, 2) });
++				object j = m.Invoke(null, new object[] { Enum.ToObject(k, 3) });
++				Type t = i.GetType();
++				System.Reflection.PropertyInfo ix = t.GetProperty("Index");
++				if (Convert.ToInt64(ix.GetValue(j, null)) > Convert.ToInt64(ix.GetValue(i, null))) i = j;
++				Func<string, object> P = n => t.GetProperty(n).GetValue(i, null);
++				Func<string, long> MB = n => Convert.ToInt64(P(n)) / 1048576;
++				Console.WriteLine("R36S GC2: gen " + P("Generation") + ", fundal " + P("Concurrent") + ", compactat " + P("Compacted")
++					+ ", heap " + MB("HeapSizeBytes") + " MB, fragmentat " + MB("FragmentedBytes")
++					+ " MB, promovat " + MB("PromotedBytes") + " MB, incarcare memorie " + MB("MemoryLoadBytes") + "/" + MB("TotalAvailableMemoryBytes")
++					+ " MB (prag " + MB("HighMemoryLoadThresholdBytes") + " MB)");
++			}
++			catch (Exception e) { gc2Log = 999; Console.WriteLine("R36S GC2: indisponibil: " + e.Message); }
++		}
++		private static void Slow(long draw)
++		{
++			if (!jitInit)
++			{
++				jitInit = true;
++				try
++				{
++					Type t = typeof(object).Assembly.GetType("System.Runtime.JitInfo");
++					if (t != null)
++					{
++						jitCount = (Func<bool, long>) Delegate.CreateDelegate(typeof(Func<bool, long>), t.GetMethod("GetCompiledMethodCount"));
++						jitTime = (Func<bool, TimeSpan>) Delegate.CreateDelegate(typeof(Func<bool, TimeSpan>), t.GetMethod("GetCompilationTime"));
++					}
++				}
++				catch (Exception e) { jitCount = null; jitTime = null; Console.WriteLine("R36S CADRU LENT: JitInfo indisponibil: " + e.Message); }
++				try
++				{
++					System.Reflection.MethodInfo mp = typeof(GC).GetMethod("GetTotalPauseDuration", Type.EmptyTypes);
++					if (mp != null) gcPause = (Func<TimeSpan>) Delegate.CreateDelegate(typeof(Func<TimeSpan>), mp);
++				}
++				catch (Exception) { gcPause = null; }
++				Console.WriteLine("R36S GC: " + (System.Runtime.GCSettings.IsServerGC ? "server" : "statie") + ", mod " + System.Runtime.GCSettings.LatencyMode
++					+ ", pauze " + (gcPause != null ? "masurate" : "nemasurate"));
++				Console.WriteLine("R36S CADRU LENT: prag " + (slowTicks * 1000 / Stopwatch.Frequency) + " ms, compilari " + (jitCount != null ? "numarate" : "nenumarate"));
++			}
++			// linia cadrului lent anterior iese acum, cu etichetele puse dupa el (EndDraw din carlig ruleaza dupa Main.Draw)
++			if (pending != null) Console.WriteLine(pending + (mark == null ? "" : " | " + mark));
++			pending = null;
++			mark = null;
++			long now = clock.ElapsedTicks;
++			int n0 = GC.CollectionCount(0), n1 = GC.CollectionCount(1), n2 = GC.CollectionCount(2);
++			int jc = jitCount != null ? (int) jitCount(true) : 0;
++			long jt = jitTime != null ? jitTime(true).Ticks : 0;
++			long pz = Pause();
++			if (n2 != sg2 && sg2 != 0) Gc2Info();
++			if (fEnd != 0 && now - fEnd > slowTicks && slowN < 300)
++			{
++				slowN += 1;
++				double ms = 1000.0 / Stopwatch.Frequency;
++				pending = (string.Format(
++					"R36S CADRU LENT {0:F0} ms: update {1:F0} ms ({2}x), draw {3:F0}, rest {4:F0} | gc +{5}/+{6}/+{7} pauza {13:F0} ms | jit +{8} metode {9:F0} ms | texturi +{10} ({11:F1} MPix){12}",
++					(now - fEnd) * ms, fUpd * ms, fUpdN, draw * ms, (now - fEnd - fUpd - draw) * ms,
++					n0 - sg0, n1 - sg1, n2 - sg2, jc - sJit, (jt - sJitT) / 10000.0,
++					NewTextures - sTex, (NewTexPix - sPix) / 1e6, "", (pz - sPause) / 10000.0));
++			}
++			sg0 = n0; sg1 = n1; sg2 = n2; sJit = jc; sJitT = jt; sTex = NewTextures; sPix = NewTexPix; sPause = pz;
++			fUpd = 0; fUpdN = 0;
++			fEnd = clock.ElapsedTicks;
++		}
++
++		private static void Report()
++		{
++			long now = clock.ElapsedTicks;
++			if (now - lastReport < Stopwatch.Frequency * 5)
++			{
++				return;
++			}
++			double secs = (now - lastReport) / (double) Stopwatch.Frequency;
++			double ms = 1000.0 / Stopwatch.Frequency;
++			string line = "R36S PROF:";
++			double frames = Math.Max(1, calls[1]);
++			for (int i = 0; i < 2; i += 1)
++			{
++				line += string.Format(" {0} {1:F1}/s avg {2:F1}ms max {3:F0}ms |",
++					names[i], calls[i] / secs,
++					calls[i] > 0 ? total[i] * ms / calls[i] : 0,
++					worst[i] * ms);
++				total[i] = 0; calls[i] = 0; worst[i] = 0;
++			}
++			int n0 = GC.CollectionCount(0), n1 = GC.CollectionCount(1), n2 = GC.CollectionCount(2);
++			line += string.Format(" gc0 {0} gc1 {1} gc2 {2} heap {3}MB",
++				n0 - g0, n1 - g1, n2 - g2, GC.GetTotalMemory(false) / 1048576);
++			g0 = n0; g1 = n1; g2 = n2;
++			long rp = Pause();
++			if (gcPause != null) line += string.Format(" pauza GC {0:F0} ms", (rp - rPause) / 10000.0);
++			rPause = rp;
++			line += string.Format(" | SpriteBatch {0:F0} apeluri/cadru, {1:F0} sprite, grupare -{2:F0}",
++				Microsoft.Xna.Framework.Graphics.SpriteBatch.R36SDraws / frames,
++				Microsoft.Xna.Framework.Graphics.SpriteBatch.R36SSprites / frames,
++				Microsoft.Xna.Framework.Graphics.SpriteBatch.R36SSaved / frames);
++			if (Environment.GetEnvironmentVariable("R36S_GRUPARE") == "2")
++			{
++				line += string.Format(" | VERIFICARE inversate {0} intersectate {1}",
++					Microsoft.Xna.Framework.Graphics.SpriteBatch.R36SChecked,
++					Microsoft.Xna.Framework.Graphics.SpriteBatch.R36SBad);
++			}
++			Microsoft.Xna.Framework.Graphics.SpriteBatch.R36SDraws = 0;
++			Microsoft.Xna.Framework.Graphics.SpriteBatch.R36SSprites = 0;
++			Microsoft.Xna.Framework.Graphics.SpriteBatch.R36SSaved = 0;
++			lastReport = now;
++			Console.WriteLine(line);
++		}
++	}
++}

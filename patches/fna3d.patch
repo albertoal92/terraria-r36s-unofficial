@@ -1,0 +1,831 @@
+diff --git a/src/FNA3D_Driver_OpenGL.c b/src/FNA3D_Driver_OpenGL.c
+index 2947b9f..dfcd989 100644
+--- a/src/FNA3D_Driver_OpenGL.c
++++ b/src/FNA3D_Driver_OpenGL.c
+@@ -86,6 +86,8 @@ struct OpenGLTexture /* Cast from FNA3D_Texture* */
+ 	};
+ 	OpenGLTexture *next; /* linked list */
+ 	uint8_t external;
++	uint64_t r36sHash; /* R36S */
++	uint8_t r36sAstc; /* R36S */
+ };
+ 
+ static OpenGLTexture NullTexture =
+@@ -1213,10 +1215,16 @@ static void OPENGL_GetBackbufferSize(
+ 
+ /* Quit */
+ 
++#ifdef R36S_ASTC
++static void r36sPrezQuit(void);
++#endif
+ static void OPENGL_DestroyDevice(FNA3D_Device *device)
+ {
+ 	OpenGLRenderer *renderer = (OpenGLRenderer*) device->driverData;
+ 
++#ifdef R36S_ASTC
++	r36sPrezQuit();
++#endif
+ 	if (renderer->useCoreProfile)
+ 	{
+ 		renderer->glBindVertexArray(0);
+@@ -1311,6 +1319,293 @@ static inline void DisposeResources(OpenGLRenderer *renderer)
+ 	#undef DISPOSE
+ }
+ 
++#ifdef R36S_ASTC
++static uint64_t r36sSwapT = 0;
++#define R36S_SWAP(win) do { uint64_t r36sS0 = SDL_GetPerformanceCounter(); SDL_GL_SwapWindow(win); r36sSwapT += SDL_GetPerformanceCounter() - r36sS0; } while (0)
++#else
++#define R36S_SWAP(win) SDL_GL_SwapWindow(win)
++#endif
++
++#ifdef R36S_ASTC
++#include <stdio.h>
++/* R36S_PREZ: vezi patcher/r36s_prezpatch.py */
++#define R36S_NBUF 2
++#ifndef GL_SYNC_GPU_COMMANDS_COMPLETE
++#define GL_SYNC_GPU_COMMANDS_COMPLETE 0x9117
++#endif
++typedef void *r36sSync;
++static struct
++{
++	int mode; /* 0 original, 1 fir, 2 test */
++	int phase; /* 0 normal, 1 glFinish cronometrat, 2 fara vsync, 3 fir */
++	int ok, held, quit, cmd, cur, w, h;
++	uint64_t phaseT, finishT, waitT, copyT;
++	int phaseN;
++	SDL_Window *win;
++	SDL_GLContext mainCtx, ctx;
++	SDL_Thread *thr;
++	SDL_Semaphore *go, *done;
++	GLuint tex[R36S_NBUF], fboMain, fboThr;
++	r36sSync ready[R36S_NBUF], freed[R36S_NBUF];
++	uint64_t tFence, tSwap; /* scrise de fir, citite de firul principal numai dupa "done" */
++	OpenGLRenderer *r;
++	r36sSync (GLAPIENTRY *FenceSync)(GLenum, GLbitfield);
++	void (GLAPIENTRY *WaitSync)(r36sSync, GLbitfield, uint64_t);
++	GLenum (GLAPIENTRY *ClientWaitSync)(r36sSync, GLbitfield, uint64_t);
++	void (GLAPIENTRY *DeleteSync)(r36sSync);
++	void (GLAPIENTRY *Finish)(void);
++	void (GLAPIENTRY *Flush)(void);
++	void *(*eglCtx)(void), *(*eglDpy)(void);
++	unsigned int (*eglMake)(void*, void*, void*, void*);
++	void *dpy;
++} r36sP;
++
++/* firul principal deseneaza fara fereastra. SDL poate spune "succes" si sa lase contextul gol (driverul offscreen): verific in EGL */
++static int r36sNoWindow(void)
++{
++	if (SDL_GL_MakeCurrent(NULL, r36sP.mainCtx) == 0 && r36sP.eglCtx() == (void*) r36sP.mainCtx) return 1;
++	return r36sP.eglMake(r36sP.dpy, NULL, NULL, (void*) r36sP.mainCtx) && r36sP.eglCtx() == (void*) r36sP.mainCtx;
++}
++static int r36sWindow(SDL_GLContext c)
++{
++	return SDL_GL_MakeCurrent(r36sP.win, c) == 0 && r36sP.eglCtx() == (void*) c;
++}
++
++static int r36sPrezMode(void)
++{
++	static int m = -1;
++	if (m < 0)
++	{
++		const char *e = SDL_getenv("R36S_PREZ");
++		m = (e == NULL || *e == '\0' || *e == '0') ? 0 : (*e == 't' ? 2 : 1);
++	}
++	return m;
++}
++
++static int r36sPrezThread(void *unused)
++{
++	int have = 0, i;
++	uint64_t t0, t1;
++	OpenGLRenderer *r = r36sP.r;
++	(void) unused;
++	while (1)
++	{
++		SDL_WaitSemaphore(r36sP.go);
++		if (r36sP.cmd < 0) /* elibereaza fereastra */
++		{
++			if (have) SDL_GL_MakeCurrent(NULL, NULL);
++			have = 0;
++			if (r36sP.quit) { SDL_SignalSemaphore(r36sP.done); return 0; }
++			SDL_SignalSemaphore(r36sP.done);
++			continue;
++		}
++		i = r36sP.cmd;
++		if (!have)
++		{
++			if (!r36sWindow(r36sP.ctx))
++			{
++				SDL_Log("R36S PREZ: firul nu poate lua fereastra: %s", SDL_GetError());
++				r36sP.ok = 0;
++				SDL_SignalSemaphore(r36sP.done);
++				continue;
++			}
++			SDL_GL_SetSwapInterval(1);
++			if (r36sP.fboThr == 0) r->glGenFramebuffers(1, &r36sP.fboThr);
++			have = 1;
++		}
++		t0 = SDL_GetPerformanceCounter();
++		if (r36sP.ready[i] != NULL)
++		{
++			r36sP.ClientWaitSync(r36sP.ready[i], 0, 1000000000ull);
++			r36sP.DeleteSync(r36sP.ready[i]);
++			r36sP.ready[i] = NULL;
++		}
++		t1 = SDL_GetPerformanceCounter();
++		r->glBindFramebuffer(GL_READ_FRAMEBUFFER, r36sP.fboThr);
++		r->glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, r36sP.tex[i], 0);
++		r->glBindFramebuffer(GL_DRAW_FRAMEBUFFER, r->realBackbufferFBO);
++		{
++			int dw, dh;
++			SDL_GetWindowSizeInPixels(r36sP.win, &dw, &dh);
++			/* textura e deja cu susul in sus, ca fereastra */
++			r->glBlitFramebuffer(0, 0, r36sP.w, r36sP.h, 0, 0, dw, dh, GL_COLOR_BUFFER_BIT, r->backbufferScaleMode);
++		}
++		{ /* doar banc: ce ajunge in fereastra, la fiecare 40 de cadre */
++			static int n; const char *d = SDL_getenv("R36S_PREZDUMP");
++			if (d != NULL && ++n % 40 == 0)
++			{
++				int dw, dh; FILE *o; unsigned char *b;
++				SDL_GetWindowSizeInPixels(r36sP.win, &dw, &dh);
++				b = (unsigned char*) SDL_malloc(dw * dh * 4);
++				r->glBindFramebuffer(GL_READ_FRAMEBUFFER, r->realBackbufferFBO);
++				r->glReadPixels(0, 0, dw, dh, GL_RGBA, GL_UNSIGNED_BYTE, b);
++				if ((o = fopen(d, "wb")) != NULL) { fprintf(o, "%d %d\n", dw, dh); fwrite(b, 4, dw * dh, o); fclose(o); }
++				SDL_free(b);
++			}
++		}
++		r36sP.freed[i] = r36sP.FenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
++		SDL_GL_SwapWindow(r36sP.win);
++		r36sP.tFence += t1 - t0;
++		r36sP.tSwap += SDL_GetPerformanceCounter() - t1;
++		SDL_SignalSemaphore(r36sP.done);
++	}
++}
++
++/* asteapta ca firul sa termine ce are de afisat */
++static void r36sPrezIdle(void)
++{
++	if (r36sP.held == 2) { SDL_WaitSemaphore(r36sP.done); r36sP.held = 1; }
++}
++
++/* fereastra inapoi la firul principal */
++static void r36sPrezRelease(void)
++{
++	if (!r36sP.held) return;
++	r36sPrezIdle();
++	r36sP.cmd = -1;
++	SDL_SignalSemaphore(r36sP.go);
++	SDL_WaitSemaphore(r36sP.done);
++	r36sP.held = 0;
++	if (!r36sWindow(r36sP.mainCtx))
++		SDL_Log("R36S PREZ: fereastra nu a revenit: %s", SDL_GetError());
++}
++
++static void r36sPrezInit(OpenGLRenderer *r, SDL_Window *win)
++{
++	r36sP.mode = r36sPrezMode();
++	if (r36sP.mode == 0 || r36sP.thr != NULL) return;
++	r36sP.r = r; r36sP.win = win; r36sP.mainCtx = r->context;
++	#define G(n) *(void**) &r36sP.n = SDL_GL_GetProcAddress("gl" #n)
++	G(FenceSync); G(WaitSync); G(ClientWaitSync); G(DeleteSync); G(Finish); G(Flush);
++	#undef G
++	*(void**) &r36sP.eglCtx = SDL_GL_GetProcAddress("eglGetCurrentContext");
++	*(void**) &r36sP.eglDpy = SDL_GL_GetProcAddress("eglGetCurrentDisplay");
++	*(void**) &r36sP.eglMake = SDL_GL_GetProcAddress("eglMakeCurrent");
++	if (!r36sP.eglCtx || !r36sP.eglDpy || !r36sP.eglMake || r36sP.eglCtx() != (void*) r->context)
++	{
++		SDL_Log("R36S PREZ: EGL indisponibil, raman pe afisarea obisnuita");
++		r36sP.mode = 0;
++		return;
++	}
++	r36sP.dpy = r36sP.eglDpy();
++	SDL_GL_SetAttribute(SDL_GL_SHARE_WITH_CURRENT_CONTEXT, 1);
++	r36sP.ctx = SDL_GL_CreateContext(win);
++	SDL_GL_SetAttribute(SDL_GL_SHARE_WITH_CURRENT_CONTEXT, 0);
++	if (r36sP.ctx == NULL) SDL_Log("R36S PREZ: fara context partajat: %s", SDL_GetError());
++	/* proba: firul principal poate desena fara fereastra? */
++	if (r36sP.ctx != NULL && r36sNoWindow()) r36sP.ok = 1;
++	else SDL_Log("R36S PREZ: fara fereastra nu merge: %s", SDL_GetError());
++	if (!r36sWindow(r36sP.mainCtx)) SDL_Log("R36S PREZ: fereastra nu a revenit: %s", SDL_GetError());
++	if (!r36sP.FenceSync || !r36sP.WaitSync || !r36sP.ClientWaitSync || !r36sP.DeleteSync || !r36sP.Finish || !r36sP.Flush) r36sP.ok = 0;
++	if (r36sP.ok)
++	{
++		r36sP.go = SDL_CreateSemaphore(0);
++		r36sP.done = SDL_CreateSemaphore(0);
++		r36sP.thr = SDL_CreateThread(r36sPrezThread, "R36SPrez", NULL);
++		if (r36sP.thr == NULL) r36sP.ok = 0;
++	}
++	r36sP.phase = r36sP.mode == 1 ? 3 : 0;
++	SDL_Log("R36S PREZ: mod %d, fir %s", r36sP.mode, r36sP.ok ? "gata" : "INDISPONIBIL");
++}
++
++static void r36sPrezQuit(void)
++{
++	if (r36sP.thr == NULL) return;
++	r36sPrezIdle();
++	r36sP.quit = 1; r36sP.cmd = -1;
++	SDL_SignalSemaphore(r36sP.go);
++	SDL_WaitThread(r36sP.thr, NULL);
++	r36sP.thr = NULL; r36sP.held = 0; r36sP.ok = 0;
++	SDL_GL_MakeCurrent(r36sP.win, r36sP.mainCtx);
++	SDL_GL_DeleteContext(r36sP.ctx);
++}
++
++/* dupa ce cadrul e gata in "faux backbuffer": 1 = preluat de fir, 0 = calea obisnuita */
++static int r36sPrezPresent(OpenGLRenderer *r)
++{
++	static const char *names[4] = { "normal", "glFinish", "fara-vsync", "FIR" };
++	uint64_t now = SDL_GetPerformanceCounter(), f = SDL_GetPerformanceFrequency();
++	int i = r36sP.cur, w = r->backbuffer->width, h = r->backbuffer->height;
++	double k;
++
++	if (r36sP.phaseT == 0) r36sP.phaseT = now;
++	r36sP.phaseN += 1;
++	if (now - r36sP.phaseT >= f * 10)
++	{
++		r36sPrezIdle();
++		k = 1000.0 / (double) f / (double) r36sP.phaseN;
++		SDL_Log("R36S PREZ %s: %.1f FPS | principal: glFinish %.1f, asteapta firul %.1f, copiere %.1f ms | fir: GPU %.1f, swap %.1f ms",
++			names[r36sP.phase], r36sP.phaseN * (double) f / (double) (now - r36sP.phaseT),
++			r36sP.finishT * k, r36sP.waitT * k, r36sP.copyT * k, r36sP.tFence * k, r36sP.tSwap * k);
++		r36sP.finishT = r36sP.waitT = r36sP.copyT = r36sP.tFence = r36sP.tSwap = 0;
++		r36sP.phaseN = 0; r36sP.phaseT = now;
++		if (r36sP.mode == 2)
++		{
++			r36sP.phase = (r36sP.phase + 1) % 4;
++			if (r36sP.phase != 3) { r36sPrezRelease(); SDL_GL_SetSwapInterval(r36sP.phase == 2 ? 0 : 1); }
++		}
++	}
++	if (r36sP.phase == 1)
++	{
++		r36sP.Finish();
++		r36sP.finishT += SDL_GetPerformanceCounter() - now;
++	}
++	if (r36sP.phase != 3 || !r36sP.ok)
++	{
++		r36sPrezRelease(); /* nimic daca fereastra e deja aici */
++		return 0;
++	}
++
++	/* dimensiune noua: texturi noi */
++	if (r36sP.w != w || r36sP.h != h)
++	{
++		int j;
++		r36sPrezIdle();
++		for (j = 0; j < R36S_NBUF; j += 1)
++		{
++			if (r36sP.tex[j] == 0) r->glGenTextures(1, &r36sP.tex[j]);
++			r->glBindTexture(GL_TEXTURE_2D, r36sP.tex[j]);
++			r->glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
++			r->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++			r->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++		}
++		r->glBindTexture(r->textures[0]->target, r->textures[0]->handle);
++		if (r36sP.fboMain == 0) r->glGenFramebuffers(1, &r36sP.fboMain);
++		r36sP.w = w; r36sP.h = h;
++	}
++	/* cadrul dinainte trebuie sa fie deja pe ecran: cel mult unul in urma */
++	r36sPrezIdle();
++	r36sP.waitT += SDL_GetPerformanceCounter() - now;
++	now = SDL_GetPerformanceCounter();
++	if (r36sP.freed[i] != NULL)
++	{
++		r36sP.WaitSync(r36sP.freed[i], 0, 0xFFFFFFFFFFFFFFFFull);
++		r36sP.DeleteSync(r36sP.freed[i]);
++		r36sP.freed[i] = NULL;
++	}
++	if (r->scissorTestEnable) r->glDisable(GL_SCISSOR_TEST);
++	BindReadFramebuffer(r, r->backbuffer->opengl.handle);
++	BindDrawFramebuffer(r, r36sP.fboMain);
++	r->glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, r36sP.tex[i], 0);
++	r->glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
++	if (r->scissorTestEnable) r->glEnable(GL_SCISSOR_TEST);
++	BindFramebuffer(r, r->backbuffer->opengl.handle);
++	r36sP.ready[i] = r36sP.FenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
++	r36sP.Flush();
++	if (!r36sP.held)
++	{
++		if (!r36sNoWindow()) { SDL_Log("R36S PREZ: context pierdut, opresc firul"); r36sP.ok = 0; r36sWindow(r36sP.mainCtx); return 0; }
++		r36sP.held = 1;
++	}
++	r36sP.cmd = i;
++	r36sP.held = 2; /* 2 = are un cadru in lucru */
++	r36sP.cur = (i + 1) % R36S_NBUF;
++	SDL_SignalSemaphore(r36sP.go);
++	r36sP.copyT += SDL_GetPerformanceCounter() - now;
++	return 1;
++}
++#endif
++
+ static void OPENGL_SwapBuffers(
+ 	FNA3D_Renderer *driverData,
+ 	FNA3D_Rect *sourceRectangle,
+@@ -1321,10 +1616,42 @@ static void OPENGL_SwapBuffers(
+ 	int32_t dstX, dstY, dstW, dstH;
+ 	OpenGLRenderer *renderer = (OpenGLRenderer*) driverData;
+ 
++#ifdef R36S_ASTC
++	{
++		static uint64_t r36sT0 = 0;
++		static int r36sFrames = 0;
++		uint64_t now = SDL_GetTicks();
++		r36sFrames += 1;
++		if (r36sT0 == 0) r36sT0 = now;
++		if (now - r36sT0 >= 5000)
++		{
++			SDL_Log("R36S FPS: %.1f swap=%.1fms", r36sFrames * 1000.0 / (double) (now - r36sT0),
++				r36sSwapT * 1000.0 / (double) SDL_GetPerformanceFrequency() / (double) r36sFrames);
++			r36sSwapT = 0;
++			r36sFrames = 0;
++			r36sT0 = now;
++		}
++	}
++#endif
++
+ 	/* Only the faux-backbuffer supports presenting
+ 	 * specific regions given to Present().
+ 	 * -flibit
+ 	 */
++#ifdef R36S_ASTC
++	if (	r36sP.thr != NULL &&
++		renderer->backbuffer->type == BACKBUFFER_TYPE_OPENGL &&
++		renderer->backbuffer->multiSampleCount == 0 &&
++		sourceRectangle == NULL &&
++		destinationRectangle == NULL &&
++		r36sPrezPresent(renderer)	)
++	{
++		ExecuteCommands(renderer);
++		DisposeResources(renderer);
++		return;
++	}
++	r36sPrezRelease();
++#endif
+ 	if (renderer->backbuffer->type == BACKBUFFER_TYPE_OPENGL)
+ 	{
+ 		if (sourceRectangle != NULL)
+@@ -1447,14 +1774,14 @@ static void OPENGL_SwapBuffers(
+ 			renderer->glEnable(GL_SCISSOR_TEST);
+ 		}
+ 
+-		SDL_GL_SwapWindow((SDL_Window*) overrideWindowHandle);
++		R36S_SWAP((SDL_Window*) overrideWindowHandle);
+ 
+ 		BindFramebuffer(renderer, renderer->backbuffer->opengl.handle);
+ 	}
+ 	else
+ 	{
+ 		/* Nothing left to do, just swap! */
+-		SDL_GL_SwapWindow((SDL_Window*) overrideWindowHandle);
++		R36S_SWAP((SDL_Window*) overrideWindowHandle);
+ 	}
+ 
+ 	/* Run any threaded commands */
+@@ -2880,6 +3207,9 @@ static void OPENGL_INTERNAL_CreateBackbuffer(
+ 				drawY != parameters->backBufferHeight	);
+ 	useFauxBackbuffer = (	useFauxBackbuffer ||
+ 				(parameters->multiSampleCount > 0)	);
++#ifdef R36S_ASTC
++	if (r36sP.thr != NULL) useFauxBackbuffer = 1;
++#endif
+ 
+ 	if (useFauxBackbuffer)
+ 	{
+@@ -3524,6 +3854,8 @@ static inline OpenGLTexture* OPENGL_INTERNAL_CreateTexture(
+ 	result->maxMipmapLevel = 0;
+ 	result->lodBias = 0.0f;
+ 	result->format = format;
++	result->r36sHash = 0; /* R36S */
++	result->r36sAstc = 0; /* R36S */
+ 	result->next = NULL;
+ 	result->external = 0;
+ 
+@@ -3592,6 +3924,8 @@ static inline int32_t OPENGL_INTERNAL_Texture_GetPixelStoreAlignment(
+ 	return SDL_min(8, Texture_GetFormatSize(format));
+ }
+ 
++#define R36S_IsDXT(f) ((f) == FNA3D_SURFACEFORMAT_DXT1 || (f) == FNA3D_SURFACEFORMAT_DXT3 || (f) == FNA3D_SURFACEFORMAT_DXT5)
++
+ static FNA3D_Texture* OPENGL_CreateTexture2D(
+ 	FNA3D_Renderer *driverData,
+ 	FNA3D_SurfaceFormat format,
+@@ -3629,8 +3963,16 @@ static FNA3D_Texture* OPENGL_CreateTexture2D(
+ 	result->twod.width = width;
+ 	result->twod.height = height;
+ 
+-	glFormat = XNAToGL_TextureFormat[format];
+-	glInternalFormat = XNAToGL_TextureInternalFormat[format];
++	FNA3D_SurfaceFormat allocFormat = format;
++#ifdef R36S_ASTC
++	if (R36S_IsDXT(format) && !renderer->supports_s3tc)
++	{
++		allocFormat = FNA3D_SURFACEFORMAT_COLOR;
++	}
++#endif
++
++	glFormat = XNAToGL_TextureFormat[allocFormat];
++	glInternalFormat = XNAToGL_TextureInternalFormat[allocFormat];
+ 	if (glFormat == GL_COMPRESSED_TEXTURE_FORMATS)
+ 	{
+ 		for (i = 0; i < levelCount; i += 1)
+@@ -3657,7 +3999,7 @@ static FNA3D_Texture* OPENGL_CreateTexture2D(
+ 	}
+ 	else
+ 	{
+-		glType = XNAToGL_TextureDataType[format];
++		glType = XNAToGL_TextureDataType[allocFormat];
+ 		for (i = 0; i < levelCount; i += 1)
+ 		{
+ 			renderer->glTexImage2D(
+@@ -3869,6 +4211,255 @@ static void OPENGL_AddDisposeTexture(
+ 	}
+ }
+ 
++/* ===== R36S: cache texturi ===== */
++#include <stdio.h>
++#include <sys/stat.h>
++
++static uint64_t R36S_Hash(const uint8_t *p, size_t n)
++{
++	uint64_t h = 1469598103934665603ULL ^ (uint64_t) n;
++	uint64_t v;
++	size_t i = 0;
++	for (; i + 8 <= n; i += 8)
++	{
++		SDL_memcpy(&v, p + i, 8);
++		h ^= v;
++		h *= 1099511628211ULL;
++		h ^= h >> 32;
++	}
++	for (; i < n; i += 1)
++	{
++		h ^= p[i];
++		h *= 1099511628211ULL;
++	}
++	return h;
++}
++
++#ifdef R36S_TEXDUMP
++static const char *R36S_DumpDir(void)
++{
++	static int init = 0;
++	static const char *dir = NULL;
++	if (!init) { dir = SDL_getenv("R36S_TEXDUMP_DIR"); init = 1; }
++	return dir;
++}
++
++static void R36S_Dump(OpenGLTexture *t, const void *data, size_t len)
++{
++	char path[1024];
++	struct stat st;
++	FILE *f;
++	const char *dir = R36S_DumpDir();
++	if (dir == NULL) return;
++	SDL_snprintf(path, sizeof(path), "%s/%016llx_%dx%d.rgba", dir,
++		(unsigned long long) t->r36sHash, t->twod.width, t->twod.height);
++	if (stat(path, &st) == 0) return;
++	f = fopen(path, "wb");
++	if (f != NULL) { fwrite(data, 1, len, f); fclose(f); }
++}
++
++static void R36S_LogGetData(OpenGLTexture *t)
++{
++	char path[1024];
++	FILE *f;
++	const char *dir = R36S_DumpDir();
++	if (dir == NULL) return;
++	SDL_snprintf(path, sizeof(path), "%s/getdata.txt", dir);
++	f = fopen(path, "a");
++	if (f != NULL)
++	{
++		fprintf(f, "%016llx %dx%d\n", (unsigned long long) t->r36sHash,
++			t->twod.width, t->twod.height);
++		fclose(f);
++	}
++}
++#endif /* R36S_TEXDUMP */
++
++#ifdef R36S_ASTC
++static int r36sHits = 0, r36sMiss = 0;
++static uint64_t r36sHashT = 0, r36sAstcT = 0, r36sStart = 0;
++static void R36S_Stats(void)
++{
++	if (((r36sHits + r36sMiss) % 250) == 0)
++	{
++		SDL_Log("R36S ASTC: %d din cache, %d fara | t=%llus hash=%llums astc=%llums", r36sHits, r36sMiss,
++			(unsigned long long) ((SDL_GetPerformanceCounter() - r36sStart) / SDL_GetPerformanceFrequency()),
++			(unsigned long long) (r36sHashT * 1000 / SDL_GetPerformanceFrequency()),
++			(unsigned long long) (r36sAstcT * 1000 / SDL_GetPerformanceFrequency()));
++	}
++}
++
++static uint8_t R36S_TryASTC(OpenGLRenderer *renderer, OpenGLTexture *t)
++{
++	static int init = 0;
++	static const char *dir = NULL;
++	char path[1024];
++	FILE *f;
++	long len;
++	uint8_t *buf;
++	int32_t bx, by, xs, ys;
++	GLenum fmt;
++
++	if (!init) { dir = SDL_getenv("R36S_ASTC_DIR"); init = 1; }
++	if (dir == NULL) return 0;
++
++	SDL_snprintf(path, sizeof(path), "%s/%02x/%016llx_%dx%d.astc", dir,
++		(unsigned int) ((t->r36sHash >> 56) & 0xFF),
++		(unsigned long long) t->r36sHash, t->twod.width, t->twod.height);
++	f = fopen(path, "rb");
++	if (f == NULL)
++	{
++		SDL_snprintf(path, sizeof(path), "%s/%016llx_%dx%d.astc", dir,
++			(unsigned long long) t->r36sHash, t->twod.width, t->twod.height);
++		f = fopen(path, "rb");
++	}
++	if (f == NULL) { r36sMiss += 1; R36S_Stats(); return 0; }
++	fseek(f, 0, SEEK_END);
++	len = ftell(f);
++	fseek(f, 0, SEEK_SET);
++	if (len <= 16) { fclose(f); r36sMiss += 1; return 0; }
++	buf = (uint8_t*) SDL_malloc(len);
++	if (fread(buf, 1, len, f) != (size_t) len) { fclose(f); SDL_free(buf); r36sMiss += 1; return 0; }
++	fclose(f);
++
++	bx = buf[4];
++	by = buf[5];
++	xs = buf[7] | (buf[8] << 8) | (buf[9] << 16);
++	ys = buf[10] | (buf[11] << 8) | (buf[12] << 16);
++	if (	buf[0] != 0x13 || buf[1] != 0xAB || buf[2] != 0xA1 || buf[3] != 0x5C ||
++		xs != t->twod.width || ys != t->twod.height	)
++	{
++		SDL_free(buf); r36sMiss += 1; return 0;
++	}
++	if (bx == 4 && by == 4) fmt = 0x93B0;
++	else if (bx == 5 && by == 5) fmt = 0x93B2;
++	else if (bx == 6 && by == 6) fmt = 0x93B4;
++	else if (bx == 8 && by == 8) fmt = 0x93B7;
++	else { SDL_free(buf); r36sMiss += 1; return 0; }
++
++	renderer->glCompressedTexImage2D(
++		GL_TEXTURE_2D, 0, fmt, xs, ys, 0,
++		(GLsizei) (len - 16), buf + 16
++	);
++	SDL_free(buf);
++	t->r36sAstc = 1;
++	r36sHits += 1;
++	R36S_Stats();
++	return 1;
++}
++#endif /* R36S_ASTC */
++
++#ifdef R36S_ASTC
++static void R36S_C565(uint16_t c, uint8_t *o)
++{
++	o[0] = (uint8_t) (((c >> 11) & 31) * 255 / 31);
++	o[1] = (uint8_t) (((c >> 5) & 63) * 255 / 63);
++	o[2] = (uint8_t) ((c & 31) * 255 / 31);
++}
++
++static uint8_t* R36S_DecompressDXT(const uint8_t *src, int32_t len, int32_t w, int32_t h, FNA3D_SurfaceFormat fmt)
++{
++	int32_t bw = (w + 3) / 4, bh = (h + 3) / 4;
++	int32_t bs = (fmt == FNA3D_SURFACEFORMAT_DXT1) ? 8 : 16;
++	int32_t bx, by, px, py, i;
++	uint8_t *out;
++	if (len < bw * bh * bs) return NULL;
++	out = (uint8_t*) SDL_calloc((size_t) w * h, 4);
++	if (out == NULL) return NULL;
++	for (by = 0; by < bh; by += 1)
++	for (bx = 0; bx < bw; bx += 1)
++	{
++		const uint8_t *b = src + (by * bw + bx) * bs;
++		const uint8_t *cb = (fmt == FNA3D_SURFACEFORMAT_DXT1) ? b : b + 8;
++		uint8_t pal[4][4], alpha[8];
++		uint16_t c0 = cb[0] | (cb[1] << 8), c1 = cb[2] | (cb[3] << 8);
++		uint32_t idx = cb[4] | (cb[5] << 8) | (cb[6] << 16) | ((uint32_t) cb[7] << 24);
++		uint64_t aidx = 0;
++		R36S_C565(c0, pal[0]); R36S_C565(c1, pal[1]);
++		pal[0][3] = pal[1][3] = 255;
++		if (c0 > c1 || fmt != FNA3D_SURFACEFORMAT_DXT1)
++		{
++			for (i = 0; i < 3; i += 1)
++			{
++				pal[2][i] = (uint8_t) ((2 * pal[0][i] + pal[1][i]) / 3);
++				pal[3][i] = (uint8_t) ((pal[0][i] + 2 * pal[1][i]) / 3);
++			}
++			pal[2][3] = pal[3][3] = 255;
++		}
++		else
++		{
++			for (i = 0; i < 3; i += 1)
++			{
++				pal[2][i] = (uint8_t) ((pal[0][i] + pal[1][i]) / 2);
++				pal[3][i] = 0;
++			}
++			pal[2][3] = 255; pal[3][3] = 0;
++		}
++		if (fmt == FNA3D_SURFACEFORMAT_DXT5)
++		{
++			alpha[0] = b[0]; alpha[1] = b[1];
++			if (alpha[0] > alpha[1])
++				for (i = 1; i < 7; i += 1) alpha[i + 1] = (uint8_t) (((7 - i) * alpha[0] + i * alpha[1]) / 7);
++			else
++			{
++				for (i = 1; i < 5; i += 1) alpha[i + 1] = (uint8_t) (((5 - i) * alpha[0] + i * alpha[1]) / 5);
++				alpha[6] = 0; alpha[7] = 255;
++			}
++			for (i = 0; i < 6; i += 1) aidx |= ((uint64_t) b[2 + i]) << (8 * i);
++		}
++		for (py = 0; py < 4; py += 1)
++		for (px = 0; px < 4; px += 1)
++		{
++			int32_t x = bx * 4 + px, y = by * 4 + py, k = py * 4 + px;
++			uint8_t *o, *p;
++			if (x >= w || y >= h) continue;
++			o = out + ((size_t) y * w + x) * 4;
++			p = pal[(idx >> (2 * k)) & 3];
++			o[0] = p[0]; o[1] = p[1]; o[2] = p[2]; o[3] = p[3];
++			if (fmt == FNA3D_SURFACEFORMAT_DXT3)
++				o[3] = (uint8_t) (((b[k / 2] >> ((k & 1) * 4)) & 15) * 17);
++			else if (fmt == FNA3D_SURFACEFORMAT_DXT5)
++				o[3] = alpha[(aidx >> (3 * k)) & 7];
++		}
++	}
++	return out;
++}
++
++static void R36S_SetDXT(OpenGLRenderer *renderer, OpenGLTexture *t,
++	int32_t x, int32_t y, int32_t w, int32_t h, int32_t level, void *data, int32_t dataLength)
++{
++	uint8_t *rgba;
++	if (	level == 0 && x == 0 && y == 0 && !t->hasMipmaps &&
++		w == t->twod.width && h == t->twod.height	)
++	{
++		t->r36sHash = R36S_Hash((const uint8_t*) data, (size_t) dataLength);
++		if (R36S_TryASTC(renderer, t)) return;
++	}
++	if (t->r36sAstc)
++	{
++		renderer->glTexImage2D(
++			GL_TEXTURE_2D, 0,
++			XNAToGL_TextureInternalFormat[FNA3D_SURFACEFORMAT_COLOR],
++			t->twod.width, t->twod.height, 0,
++			XNAToGL_TextureFormat[FNA3D_SURFACEFORMAT_COLOR],
++			XNAToGL_TextureDataType[FNA3D_SURFACEFORMAT_COLOR],
++			NULL
++		);
++		t->r36sAstc = 0;
++	}
++	rgba = R36S_DecompressDXT((const uint8_t*) data, dataLength, w, h, t->format);
++	if (rgba == NULL) return;
++	renderer->glTexSubImage2D(
++		GL_TEXTURE_2D, level, x, y, w, h,
++		XNAToGL_TextureFormat[FNA3D_SURFACEFORMAT_COLOR],
++		XNAToGL_TextureDataType[FNA3D_SURFACEFORMAT_COLOR],
++		rgba
++	);
++	SDL_free(rgba);
++}
++#endif /* R36S_ASTC */
++/* ===== R36S sfarsit ===== */
++
+ static void OPENGL_SetTextureData2D(
+ 	FNA3D_Renderer *driverData,
+ 	FNA3D_Texture *texture,
+@@ -3903,6 +4494,14 @@ static void OPENGL_SetTextureData2D(
+ 
+ 	BindTexture(renderer, glTexture);
+ 
++#ifdef R36S_ASTC
++	if (R36S_IsDXT(glTexture->format) && !renderer->supports_s3tc)
++	{
++		R36S_SetDXT(renderer, glTexture, x, y, w, h, level, data, dataLength);
++		return;
++	}
++#endif
++
+ 	glFormat = XNAToGL_TextureFormat[glTexture->format];
+ 	if (glFormat == GL_COMPRESSED_TEXTURE_FORMATS)
+ 	{
+@@ -3936,6 +4535,63 @@ static void OPENGL_SetTextureData2D(
+ 			);
+ 		}
+ 
++#ifdef R36S_ASTC
++		/* R36S: FNA.dll trimite un marker in loc de pixeli -> incarcam direct ASTC */
++		if (dataLength == 16 && SDL_memcmp(data, "R36SASTC", 8) == 0)
++		{
++			SDL_memcpy(&glTexture->r36sHash, (const uint8_t*) data + 8, 8);
++			if (!R36S_TryASTC(renderer, glTexture))
++			{
++				SDL_Log("R36S: marker fara fisier ASTC %016llx", (unsigned long long) glTexture->r36sHash);
++			}
++			return;
++		}
++#endif
++#ifdef R36S_ASTC
++		if (glTexture->r36sAstc)
++		{
++			renderer->glTexImage2D(
++				GL_TEXTURE_2D, 0,
++				XNAToGL_TextureInternalFormat[glTexture->format],
++				glTexture->twod.width, glTexture->twod.height, 0,
++				XNAToGL_TextureFormat[glTexture->format],
++				XNAToGL_TextureDataType[glTexture->format],
++				NULL
++			);
++			glTexture->r36sAstc = 0;
++			SDL_Log("R36S: textura ASTC rescrisa -> RGBA");
++		}
++#endif
++		/* R36S: textura Color incarcata complet -> hash (+ dump pe PC) */
++		if (	level == 0 && x == 0 && y == 0 &&
++			glTexture->format == FNA3D_SURFACEFORMAT_COLOR &&
++			w == glTexture->twod.width && h == glTexture->twod.height &&
++			dataLength >= w * h * 4	)
++		{
++			
++#ifdef R36S_ASTC
++			uint64_t r36sA = SDL_GetPerformanceCounter();
++			if (r36sStart == 0) r36sStart = r36sA;
++#endif
++			glTexture->r36sHash = R36S_Hash((const uint8_t*) data, (size_t) w * h * 4);
++#ifdef R36S_ASTC
++			r36sHashT += SDL_GetPerformanceCounter() - r36sA;
++#endif
++
++#ifdef R36S_TEXDUMP
++			R36S_Dump(glTexture, data, (size_t) w * h * 4);
++#endif
++#ifdef R36S_ASTC
++			uint64_t r36sB = SDL_GetPerformanceCounter();
++			uint8_t r36sOk = !glTexture->hasMipmaps && R36S_TryASTC(renderer, glTexture);
++			r36sAstcT += SDL_GetPerformanceCounter() - r36sB;
++			if (r36sOk)
++			{
++				return;
++			}
++#endif
++		}
++
+ 		renderer->glTexSubImage2D(
+ 			GL_TEXTURE_2D,
+ 			level,
+@@ -4163,6 +4819,9 @@ static void OPENGL_GetTextureData2D(
+ 	FNA3D_Command cmd;
+ 
+ 	SDL_assert(renderer->supports_NonES3);
++#ifdef R36S_TEXDUMP
++	R36S_LogGetData((OpenGLTexture*) texture);
++#endif
+ 
+ 	if (renderer->threadID != SDL_GetCurrentThreadID())
+ 	{
+@@ -5322,19 +5981,35 @@ static int32_t OPENGL_QueryPixelCount(
+ static uint8_t OPENGL_SupportsDXT1(FNA3D_Renderer *driverData)
+ {
+ 	OpenGLRenderer *renderer = (OpenGLRenderer*) driverData;
++#ifdef R36S_TEXDUMP
++	return 0;
++#elif defined(R36S_ASTC)
++	return 1;
++#else
+ 	return renderer->supports_dxt1;
++#endif
+ }
+ 
+ static uint8_t OPENGL_SupportsS3TC(FNA3D_Renderer *driverData)
+ {
+ 	OpenGLRenderer *renderer = (OpenGLRenderer*) driverData;
++#ifdef R36S_TEXDUMP
++	return 0;
++#elif defined(R36S_ASTC)
++	return 1;
++#else
+ 	return renderer->supports_s3tc;
++#endif
+ }
+ 
+ static uint8_t OPENGL_SupportsBC7(FNA3D_Renderer *driverData)
+ {
+ 	OpenGLRenderer *renderer = (OpenGLRenderer*) driverData;
++#ifdef R36S_TEXDUMP
++	return 0;
++#else
+ 	return renderer->supports_bc7;
++#endif
+ }
+ 
+ static uint8_t OPENGL_SupportsHardwareInstancing(FNA3D_Renderer *driverData)
+@@ -6145,6 +6820,9 @@ FNA3D_Device* OPENGL_CreateDevice(
+ 	}
+ 
+ 	/* Initialize the faux backbuffer */
++#ifdef R36S_ASTC
++	r36sPrezInit(renderer, (SDL_Window*) presentationParameters->deviceWindowHandle);
++#endif
+ 	OPENGL_INTERNAL_CreateBackbuffer(renderer, presentationParameters);
+ 
+ 	/* Initialize texture collection array */

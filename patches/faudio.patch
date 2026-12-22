@@ -1,0 +1,205 @@
+diff --git a/src/FACT.c b/src/FACT.c
+index ae299fb..76ce655 100644
+--- a/src/FACT.c
++++ b/src/FACT.c
+@@ -27,6 +27,12 @@
+ #include "FAudioFX.h"
+ #include "FACT_internal.h"
+ 
++/* R36S: vezi FAudio.c si patcher/r36s_factpatch.py */
++extern FAudio *R36S_sharedAudio;
++extern FAudioMasteringVoice *R36S_sharedMaster;
++extern int R36S_sharedBorrow;
++static FACTAudioEngine *r36sBorrowEngine = NULL;
++
+ /* AudioEngine implementation */
+ 
+ static void remove_single_notification(FACTAudioEngine *engine, size_t index)
+@@ -349,6 +355,18 @@ uint32_t FACTAudioEngine_Initialize(
+ 
+ 	/* Init the FAudio subsystem */
+ 	pEngine->audio = pParams->pXAudio2;
++	if (	pEngine->audio == NULL &&
++		pParams->pMasteringVoice == NULL &&
++		R36S_sharedMaster != NULL &&
++		r36sBorrowEngine == NULL &&
++		!(FAudio_getenv("R36S_SUNET_UNIC") != NULL && FAudio_getenv("R36S_SUNET_UNIC")[0] == '0')	)
++	{
++		pEngine->audio = R36S_sharedAudio;
++		FAudio_AddRef(pEngine->audio);
++		R36S_sharedBorrow += 1;
++		r36sBorrowEngine = pEngine;
++		FAudio_Log("R36S sunet: muzica foloseste aceeasi iesire ca efectele");
++	}
+ 	if (pEngine->audio == NULL)
+ 	{
+ 		FAudio_assert(pParams->pMasteringVoice == NULL);
+@@ -371,6 +389,10 @@ uint32_t FACTAudioEngine_Initialize(
+ 
+ 	/* Create the audio device */
+ 	pEngine->master = pParams->pMasteringVoice;
++	if (pEngine == r36sBorrowEngine)
++	{
++		pEngine->master = R36S_sharedMaster;
++	}
+ 	if (pEngine->master == NULL)
+ 	{
+ 		if (FAudio_CreateMasteringVoice(
+@@ -383,6 +405,8 @@ uint32_t FACTAudioEngine_Initialize(
+ 			NULL
+ 		) != 0) {
+ 			FAudio_Release(pEngine->audio);
++			pEngine->audio = NULL; /* R36S: altfel ShutDown il elibereaza a doua oara (double free) */
++			pEngine->master = NULL;
+ 			FAudio_PlatformUnlockMutex(pEngine->apiLock);
+ 			return FAUDIO_E_INVALID_CALL;
+ 		}
+@@ -448,7 +472,7 @@ uint32_t FACTAudioEngine_ShutDown(FACTAudioEngine *pEngine)
+ 	FAudio_PlatformLockMutex(pEngine->apiLock);
+ 
+ 	/* Stop the platform stream before freeing stuff! */
+-	if (pEngine->audio != NULL)
++	if (pEngine->audio != NULL && pEngine != r36sBorrowEngine) /* R36S: nu opri efectele */
+ 	{
+ 		FAudio_StopEngine(pEngine->audio);
+ 	}
+@@ -510,10 +534,15 @@ uint32_t FACTAudioEngine_ShutDown(FACTAudioEngine *pEngine)
+ 	{
+ 		FAudioVoice_DestroyVoice(pEngine->reverbVoice);
+ 	}
+-	if (pEngine->master != NULL)
++	if (pEngine->master != NULL && pEngine != r36sBorrowEngine)
+ 	{
+ 		FAudioVoice_DestroyVoice(pEngine->master);
+ 	}
++	if (pEngine == r36sBorrowEngine)
++	{
++		R36S_sharedBorrow -= 1;
++		r36sBorrowEngine = NULL;
++	}
+ 	if (pEngine->audio != NULL)
+ 	{
+ 		FAudio_Release(pEngine->audio);
+diff --git a/src/FAudio.c b/src/FAudio.c
+index bb2eddc..95b4236 100644
+--- a/src/FAudio.c
++++ b/src/FAudio.c
+@@ -145,6 +145,11 @@ uint32_t FAudioCOMConstructWithCustomAllocatorEXT(
+ 	return 0;
+ }
+ 
++/* R36S: iesirea comuna pentru efecte (FNA) si muzica (FACT), vezi patcher/r36s_factpatch.py */
++FAudio *R36S_sharedAudio = NULL;
++FAudioMasteringVoice *R36S_sharedMaster = NULL;
++int R36S_sharedBorrow = 0;
++
+ uint32_t FAudio_AddRef(FAudio *audio)
+ {
+ 	LOG_API_ENTER(audio)
+@@ -790,6 +795,12 @@ uint32_t FAudio_CreateMasteringVoice(
+ 		);
+ 	}
+ 
++	if (R36S_sharedMaster == NULL)
++	{
++		R36S_sharedAudio = audio;
++		R36S_sharedMaster = *ppMasteringVoice;
++	}
++
+ 	LOG_API_EXIT(audio)
+ 	return 0;
+ }
+@@ -2365,6 +2376,12 @@ static void destroy_voice(FAudioVoice *voice)
+ {
+ 	uint32_t i;
+ 
++	if (voice == R36S_sharedMaster)
++	{
++		R36S_sharedMaster = NULL;
++		R36S_sharedAudio = NULL;
++	}
++
+ 	/* TODO: Check for dependencies and remove from audio graph first! */
+ 	FAudio_OPERATIONSET_ClearAllForVoice(voice);
+ 
+@@ -2542,6 +2559,12 @@ uint32_t FAudioVoice_DestroyVoiceSafeEXT(FAudioVoice *voice)
+ {
+ 	uint32_t ret;
+ 
++	/* R36S: muzica inca o foloseste; se distruge cand FAudio ajunge la 0 referinte */
++	if (voice == R36S_sharedMaster && R36S_sharedBorrow > 0)
++	{
++		return 0;
++	}
++
+ 	FAudio* audio = voice->audio;
+ 
+ 	LOG_API_ENTER(audio)
+diff --git a/src/FAudio_platform_sdl2.c b/src/FAudio_platform_sdl2.c
+index 39f7480..8685d96 100644
+--- a/src/FAudio_platform_sdl2.c
++++ b/src/FAudio_platform_sdl2.c
+@@ -169,7 +169,14 @@ void FAudio_PlatformInit(
+ 		want.samples = want.freq / 100;
+ 	}
+ 
++	/* R36S: bucati mai mari (R36S_SUNET_ESANT), ca procesorul lent sa nu rateze (pocnituri) */
++	if (SDL_getenv("R36S_SUNET_ESANT") != NULL && SDL_atoi(SDL_getenv("R36S_SUNET_ESANT")) > 0)
++	{
++		want.samples = SDL_atoi(SDL_getenv("R36S_SUNET_ESANT"));
++	}
++
+ 	/* Open the device (or at least try to) */
++	int r36sTry = 0;
+ iosretry:
+ 	device = SDL_OpenAudioDevice(
+ 		deviceIndex > 0 ? SDL_GetAudioDeviceName(deviceIndex - 1, 0) : NULL,
+@@ -198,6 +205,14 @@ iosretry:
+ 		{
+ 			goto iosretry;
+ 		}
++		/* R36S: ocupat de altcineva? mai incerc putin, apoi mut */
++		if (++r36sTry < 5)
++		{
++			SDL_Delay(300);
++			goto iosretry;
++		}
++		SDL_Log("R36S sunet: nu pot deschide dispozitivul (%s), jocul merge fara sunet", err);
++		*platformDevice = NULL;
+ 
+ 		FAudio_assert(0 && "Failed to open audio device!");
+ 		return;
+@@ -211,6 +226,10 @@ iosretry:
+ 		&DATAFORMAT_SUBTYPE_IEEE_FLOAT
+ 	);
+ 	*updateSize = have.samples;
++	SDL_Log(
++		"R36S sunet: %s, %d Hz, %d canale, %d esantioane pe bucata (cerut %d Hz, %d)",
++		SDL_GetCurrentAudioDriver(), have.freq, have.channels, have.samples, want.freq, want.samples
++	);
+ 
+ 	/* SDL_AudioDeviceID is a Uint32, anybody using a 16-bit PC still? */
+ 	*platformDevice = (void*) ((size_t) device);
+@@ -229,6 +248,13 @@ uint32_t FAudio_PlatformGetDeviceCount()
+ 	uint32_t devCount = SDL_GetNumAudioDevices(0);
+ 	if (devCount == 0)
+ 	{
++		/* R36S: lista goala nu inseamna ca "default" nu merge */
++		const char *drv = SDL_GetCurrentAudioDriver();
++		if (drv != NULL && SDL_strcmp(drv, "dummy") != 0 && SDL_strcmp(drv, "disk") != 0)
++		{
++			SDL_Log("R36S sunet: niciun dispozitiv listat de %s, folosesc dispozitivul implicit", drv);
++			return 1;
++		}
+ 		return 0;
+ 	}
+ 	return devCount + 1; /* Add one for "Default Device" */
+@@ -307,7 +333,7 @@ uint32_t FAudio_PlatformGetDeviceDetails(
+ 	if (index == 0)
+ 	{
+ 		/* TODO: Do we want to squeeze the name into the output? */
+-		if (SDL_GetDefaultAudioInfo(NULL, &spec, 0) < 0)
++		if (1) /* R36S: SDL2 de pe consola crapa aici */
+ 		{
+ 			SDL_zero(spec);
+ 		}

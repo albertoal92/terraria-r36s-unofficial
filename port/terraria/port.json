@@ -1,0 +1,35 @@
+{
+  "version": 3,
+  "name": "terraria.zip",
+  "items": [
+    "Terraria.sh",
+    "terraria"
+  ],
+  "items_opt": [],
+  "attr": {
+    "title": "Terraria",
+    "porter": [
+      "terraria-r36s contributors"
+    ],
+    "desc": "Unofficial R36S (RK3326) build of Terraria 1.4.6.2: bundled .NET 8, FNA/FNA3D/FAudio rebuilt for SDL2 and an ASTC texture cache for Mali-G31. Not affiliated with Re-Logic.",
+    "inst": "Needs your own GOG copy of Terraria for Linux, version 1.4.6.2. Run prepare.sh on a Linux PC to build this folder from your installer. GOG build: not tested on real GOG files yet.",
+    "genres": [
+      "adventure",
+      "rpg"
+    ],
+    "image": {},
+    "rtr": false,
+    "exp": true,
+    "runtime": [],
+    "reqs": [],
+    "arch": [
+      "aarch64"
+    ],
+    "store": [
+      {
+        "name": "GOG",
+        "gameurl": "https://www.gog.com/game/terraria"
+      }
+    ]
+  }
+}
