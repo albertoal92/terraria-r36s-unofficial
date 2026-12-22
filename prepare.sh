@@ -104,11 +104,13 @@ if [ -n "$GIV" ] && [ "${GIV#*"$WANT_VERSION"}" = "$GIV" ]; then
 fi
 
 step "structure"
+# Steam-named files alone decide nothing (a GOG copy can contain them): only noted. What decides is social_client inside
+# Terraria.exe (checked below). A folder inside a Steam library (/steamapps/) is refused.
 STEAM=""
 for f in steam_appid.txt installscript.vdf lib64/libsteam_api.so lib/libsteam_api.so; do [ -e "$GAME/$f" ] && STEAM="$STEAM $f"; done
-case "$INPUT" in */steamapps/*) STEAM="$STEAM steamapps-path";; esac
-rep "steam_markers=${STEAM:- none}"
-[ -z "$STEAM" ] || problem "this looks like the Steam version (${STEAM# }). Only the GOG version is supported; the Steam version needs the Steam client and is not supported here"
+rep "steam_named_files=${STEAM:- none}"
+[ -z "$STEAM" ] || { echo "NOTE: Steam-named files found (${STEAM# }); they are not used. The check of Terraria.exe below decides"; rep "note=Steam-named files present (not used; Terraria.exe decides)"; }
+case "$INPUT" in */steamapps/*) problem "the input is inside a Steam library (/steamapps/). Only the GOG version is supported; the Steam version needs the Steam client and is not supported here";; esac
 MISSING=""
 for f in Terraria.exe FNA.dll Content/Images Content/Fonts "Content/Wave Bank.xwb" "Content/Sound Bank.xsb" Content/TerrariaMusic.xgs \
          Content/Fonts/Combat_Crit.xnb Content/Fonts/Combat_Text.xnb Content/Fonts/Death_Text.xnb Content/Fonts/Item_Stack.xnb Content/Fonts/Mouse_Text.xnb; do

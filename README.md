@@ -46,6 +46,9 @@ and `src/tools/HookPatch.cs`.
 `prepare.sh` refuses to run on anything else than Terraria 1.4.6.2 for GOG:
 the Steam version, other versions, missing files and damaged installers all stop with a message,
 before anything is written. Every patch looks for an exact code pattern and stops if it is not found.
+The Steam version is recognised by how `Terraria.exe` itself starts (its social client: Steam is refused,
+anything other than None is refused), and a folder inside a Steam library (`steamapps`) is refused.
+Steam-named files such as `steam_appid.txt` are only noted in the report: a GOG copy may contain them too.
 
 ## Requirements
 
@@ -89,7 +92,7 @@ Saves live in `ports/terraria/savedata/`. Options and troubleshooting: `port/ter
   ([licenses/](licenses/README.md)): FNA (Ms-PL), FNA3D/FAudio/MojoShader/SDL2-CS (zlib), .NET runtime (MIT), Mono.Cecil (MIT), ...
 - No Terraria file, texture, sound or code is in this repository, and none is downloaded by it.
   The ASTC cache and the patched game made by `prepare.sh` come from *your* files: keep them for yourself.
-- There is no patch or option to bypass Steam: the Steam version is detected and refused.
+- There is no patch or option to bypass Steam: the Steam build of `Terraria.exe` is detected and refused, and no patch changes its social client.
 - Please buy Terraria. GOG sells it DRM-free.
 
 ## Support
